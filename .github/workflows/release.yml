@@ -1,0 +1,84 @@
+name: windows-release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  W64DEVKIT_VERSION: "2.11.0"
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            march: ""
+          - arch: x86
+            march: "-m32"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download w64devkit
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/skeeto/w64devkit/releases/download/v${env:W64DEVKIT_VERSION}/w64devkit-x64-${env:W64DEVKIT_VERSION}.7z.exe" -OutFile "$env:RUNNER_TEMP\w64devkit.7z.exe"
+
+      - name: Extract w64devkit and add to PATH
+        run: |
+          & "C:\Program Files\7-Zip\7z.exe" x "$env:RUNNER_TEMP\w64devkit.7z.exe" -o"$env:RUNNER_TEMP\w64devkit" -y | Out-Null
+          $bindir = (Get-ChildItem "$env:RUNNER_TEMP\w64devkit" -Directory -Recurse -Filter bin | Select-Object -First 1).FullName
+          echo $bindir >> $env:GITHUB_PATH
+
+      - name: Build
+        run: |
+          gcc --version | Select-Object -First 1
+          make darkhttpd.exe CFLAGS="-Os -s ${{ matrix.march }}" LDFLAGS="-static ${{ matrix.march }}"
+
+      - name: Smoke test
+        run: |
+          New-Item -ItemType Directory -Force wwwtest | Out-Null
+          "hello" | Set-Content wwwtest\hello.txt -NoNewline
+          $p = Start-Process .\darkhttpd.exe -ArgumentList "wwwtest --port 18080" -PassThru
+          Start-Sleep -Milliseconds 500
+          try {
+            $r = Invoke-WebRequest -Uri "http://127.0.0.1:18080/hello.txt" -UseBasicParsing
+          } finally {
+            Stop-Process -Id $p.Id -Force
+          }
+          if ($r.StatusCode -ne 200 -or $r.Content -ne "hello") { throw "darkhttpd smoke test failed" }
+
+      - name: Package
+        run: |
+          Copy-Item darkhttpd.exe darkhttpd-windows-${{ matrix.arch }}.exe
+          Get-FileHash darkhttpd-windows-${{ matrix.arch }}.exe -Algorithm SHA256 | ForEach-Object Hash | Out-File -Encoding ascii darkhttpd-windows-${{ matrix.arch }}.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darkhttpd-windows-${{ matrix.arch }}
+          path: |
+            darkhttpd-windows-${{ matrix.arch }}.exe
+            darkhttpd-windows-${{ matrix.arch }}.exe.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build-windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: darkhttpd-windows-*
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" *.exe *.sha256 --repo ${{ github.repository }} --title "$GITHUB_REF_NAME" --generate-notes || \
+          gh release upload "$GITHUB_REF_NAME" *.exe *.sha256 --repo ${{ github.repository }} --clobber
