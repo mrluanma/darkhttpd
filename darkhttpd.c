@@ -23,6 +23,11 @@ static const char
 
 /* Possible build options: -DDEBUG -DNO_IPV6 */
 
+#ifdef _WIN32
+/* Windows XP has no inet_ntop()/inet_pton() - IPv4 only. */
+# define NO_IPV6
+#endif
+
 #ifndef NO_IPV6
 # define HAVE_INET6
 #endif
@@ -44,6 +49,41 @@ static const int debug = 1;
 # include <sys/sendfile.h>
 #endif
 
+#ifdef _WIN32
+/* Target Windows XP (5.1) unless the user overrides it. */
+# ifndef _WIN32_WINNT
+#  define _WIN32_WINNT 0x0501
+# endif
+/* stat() files bigger than 2GB: 64-bit off_t, lseek, ftruncate, st_size. */
+# define _FILE_OFFSET_BITS 64
+# define WIN32_LEAN_AND_MEAN
+/* select() on Windows is limited by fd_set size, not fd values. */
+# ifndef FD_SETSIZE
+#  define FD_SETSIZE 1024
+# endif
+# include <winsock2.h>
+# include <ws2tcpip.h>
+# include <windows.h>
+# include <sys/time.h>
+# include <sys/types.h>
+# include <sys/stat.h>
+# include <dirent.h>
+# include <assert.h>
+# include <ctype.h>
+# include <errno.h>
+# include <fcntl.h>
+# include <io.h>
+# include <limits.h>
+# include <process.h>
+# include <signal.h>
+# include <stdarg.h>
+# include <stdint.h>
+# include <stdio.h>
+# include <stdlib.h>
+# include <string.h>
+# include <time.h>
+# include <unistd.h>
+#else
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -70,6 +110,7 @@ static const int debug = 1;
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 /* The time formatting that we use in directory listings.                    */
 /* An example of the default is 2013-09-09 13:01, which should be compatible */
@@ -147,6 +188,128 @@ static const int debug = 1;
 
 CTASSERT(sizeof(unsigned long long) >= sizeof(off_t));
 #define llu(x) ((unsigned long long)(x))
+
+#ifdef _WIN32
+/* ---------- Windows compatibility shims ---------- */
+
+typedef int uid_t;
+typedef int gid_t;
+#define in_addr_t u_long
+#define getpid _getpid
+
+#ifndef O_NONBLOCK
+# define O_NONBLOCK 0
+#endif
+#ifndef S_ISDIR
+# define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+#ifndef S_ISREG
+# define S_ISREG(m) (((m) & _S_IFMT) == _S_IFREG)
+#endif
+
+/* Winsock doesn't report errors through errno; it uses WSAGetLastError()
+ * with its own WSAE* code space.
+ */
+#define sock_errno()     WSAGetLastError()
+#define SOCK_EAGAIN      WSAEWOULDBLOCK
+#define SOCK_EINTR       WSAEINTR
+#define SOCK_EMFILE      WSAEMFILE
+#define SOCK_ENFILE      WSAENOBUFS
+#define sock_errstr      wsock_strerror
+
+static const char *wsock_strerror(const int e) {
+    static char buf[256];
+    DWORD len = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL, (DWORD)e, 0, buf, sizeof(buf), NULL);
+
+    if (len == 0)
+        snprintf(buf, sizeof(buf), "winsock error %d", e);
+    else
+        while (len > 0 && (buf[len-1] == '\r' || buf[len-1] == '\n' ||
+                           buf[len-1] == '.'  || buf[len-1] == ' '))
+            buf[--len] = '\0';
+    return buf;
+}
+
+/* stat() file modification time, in seconds. */
+#define STAT_MTIME_SEC(st) ((st).st_mtime)
+
+/* setsockopt() takes a char* option pointer on Windows. */
+#define SOCKOPT_CAST (char *)
+
+/* No syslog on Windows: --syslog writes the request log to stderr. */
+#define LOG_INFO 0
+#define syslog(pri, ...) fprintf(stderr, __VA_ARGS__)
+
+/* strcasestr() is a GNU extension missing from MSVCRT. */
+static char *strcasestr(const char *haystack, const char *needle) {
+    size_t needle_len = strlen(needle);
+
+    for (; *haystack; haystack++)
+        if (strncasecmp(haystack, needle, needle_len) == 0)
+            return (char *)haystack;
+    return NULL;
+}
+
+/* inet_pton() only exists in ws2_32 on Vista+; IPv4-only version for XP. */
+static int inet_pton(const int af, const char *src, void *dst) {
+    struct in_addr *a = (struct in_addr *)dst;
+
+    if (af != AF_INET)
+        return 0;
+    a->s_addr = inet_addr(src);
+    /* inet_addr() reports INADDR_NONE for "255.255.255.255" too. */
+    return (a->s_addr != INADDR_NONE ||
+            strcmp(src, "255.255.255.255") == 0) ? 1 : 0;
+}
+
+#else /* !_WIN32 -> POSIX */
+
+#define sock_errno()     errno
+#define SOCK_EAGAIN      EAGAIN
+#define SOCK_EINTR       EINTR
+#define SOCK_EMFILE      EMFILE
+#define SOCK_ENFILE      ENFILE
+#define sock_errstr      strerror
+
+#define STAT_MTIME_SEC(st) ((st).st_mtim.tv_sec)
+#define SOCKOPT_CAST /* empty */
+
+#endif /* _WIN32 */
+
+#ifndef O_BINARY
+# define O_BINARY 0
+#endif
+
+/* serr/swarn - err()/warn() for socket calls, where the error code comes
+ * from sock_errno() and its text from sock_errstr().  These happen to be
+ * errno/strerror on POSIX.
+ */
+static void serr(const char *format, ...) __printflike(1, 2);
+static void serr(const char *format, ...) {
+    va_list va;
+    int e = sock_errno();
+
+    va_start(va, format);
+    fprintf(stderr, "error: ");
+    vfprintf(stderr, format, va);
+    va_end(va);
+    fprintf(stderr, ": %s\n", sock_errstr(e));
+    exit(1);
+}
+
+static void swarn(const char *format, ...) __printflike(1, 2);
+static void swarn(const char *format, ...) {
+    va_list va;
+    int e = sock_errno();
+
+    va_start(va, format);
+    fprintf(stderr, "warning: ");
+    vfprintf(stderr, format, va);
+    va_end(va);
+    fprintf(stderr, ": %s\n", sock_errstr(e));
+}
 
 #if defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__linux)
 # include <err.h>
@@ -343,8 +506,10 @@ static volatile int running = 0; /* signal handler sets this to false */
 #define INVALID_UID ((uid_t) -1)
 #define INVALID_GID ((gid_t) -1)
 
+#ifndef _WIN32
 static uid_t drop_uid = INVALID_UID;
 static gid_t drop_gid = INVALID_GID;
+#endif
 
 /* Default mimetype mappings - make sure this array is NULL terminated. */
 static const char *default_extension_map[] = {
@@ -410,6 +575,18 @@ static void poll_send_reply(struct connection *conn);
 /* close() that dies on error.  */
 static void xclose(const int fd) {
     if (close(fd) == -1)
+        err(1, "close()");
+}
+
+/* closesocket() that dies on error.  Sockets aren't file descriptors on
+ * Windows, so they need a different close call.
+ */
+static void xsclose(const int sock) {
+#ifdef _WIN32
+    if (closesocket(sock) == SOCKET_ERROR)
+#else
+    if (close(sock) == -1)
+#endif
         err(1, "close()");
 }
 
@@ -520,6 +697,12 @@ static void appendf(struct apbuf *buf, const char *format, ...) {
 
 /* Make the specified socket non-blocking. */
 static void nonblock_socket(const int sock) {
+#ifdef _WIN32
+    u_long nonblock = 1;
+
+    if (ioctlsocket(sock, FIONBIO, &nonblock) == SOCKET_ERROR)
+        serr("ioctlsocket(FIONBIO)");
+#else
     int flags = fcntl(sock, F_GETFL);
 
     if (flags == -1)
@@ -527,6 +710,7 @@ static void nonblock_socket(const int sock) {
     flags |= O_NONBLOCK;
     if (fcntl(sock, F_SETFL, flags) == -1)
         err(1, "fcntl() to set O_NONBLOCK");
+#endif
 }
 
 /* Split string out of src with range [left:right-1] */
@@ -862,19 +1046,19 @@ static void init_sockin(void) {
     }
 
     if (sockin == -1)
-        err(1, "socket()");
+        serr("socket()");
 
     /* reuse address */
     sockopt = 1;
     if (setsockopt(sockin, SOL_SOCKET, SO_REUSEADDR,
-                   &sockopt, sizeof(sockopt)) == -1)
-        err(1, "setsockopt(SO_REUSEADDR)");
+                   SOCKOPT_CAST &sockopt, sizeof(sockopt)) == -1)
+        serr("setsockopt(SO_REUSEADDR)");
 
     /* disable Nagle since we buffer everything ourselves */
     sockopt = 1;
     if (setsockopt(sockin, IPPROTO_TCP, TCP_NODELAY,
-            &sockopt, sizeof(sockopt)) == -1)
-        err(1, "setsockopt(TCP_NODELAY)");
+            SOCKOPT_CAST &sockopt, sizeof(sockopt)) == -1)
+        serr("setsockopt(TCP_NODELAY)");
 
 #ifdef HAVE_INET6
     if (inet6) {
@@ -883,8 +1067,8 @@ static void init_sockin(void) {
         /* listening on a specific address.                          */
         sockopt = 0;
         if (setsockopt(sockin, IPPROTO_IPV6, IPV6_V6ONLY,
-                &sockopt, sizeof (sockopt)) < 0)
-            err(1, "setsockopt (IPV6_V6ONLY)");
+                SOCKOPT_CAST &sockopt, sizeof (sockopt)) < 0)
+            serr("setsockopt (IPV6_V6ONLY)");
     }
 #endif
 
@@ -894,8 +1078,8 @@ static void init_sockin(void) {
      */
     sockopt = 1;
     if (setsockopt(sockin, SOL_SOCKET, SO_SNDBUF,
-            &sockopt, sizeof(sockopt)) == -1)
-        err(1, "setsockopt(SO_SNDBUF)");
+            SOCKOPT_CAST &sockopt, sizeof(sockopt)) == -1)
+        serr("setsockopt(SO_SNDBUF)");
 #endif
 
     /* bind socket */
@@ -905,11 +1089,11 @@ static void init_sockin(void) {
         addrin6.sin6_port = htons(bindport);
         if (bind(sockin, (struct sockaddr *)&addrin6,
                  sizeof(struct sockaddr_in6)) == -1)
-            err(1, "bind(port %u)", bindport);
+            serr("bind(port %u)", bindport);
 
         addrin_len = sizeof(addrin6);
         if (getsockname(sockin, (struct sockaddr *)&addrin6, &addrin_len) == -1)
-            err(1, "getsockname()");
+            serr("getsockname()");
         printf("listening on: http://[%s]:%u/\n",
             get_address_text(&addrin6.sin6_addr), ntohs(addrin6.sin6_port));
     } else
@@ -919,17 +1103,17 @@ static void init_sockin(void) {
         addrin.sin_port = htons(bindport);
         if (bind(sockin, (struct sockaddr *)&addrin,
                  sizeof(struct sockaddr_in)) == -1)
-            err(1, "bind(port %u)", bindport);
+            serr("bind(port %u)", bindport);
         addrin_len = sizeof(addrin);
         if (getsockname(sockin, (struct sockaddr *)&addrin, &addrin_len) == -1)
-            err(1, "getsockname()");
+            serr("getsockname()");
         printf("listening on: http://%s:%u/\n",
             get_address_text(&addrin.sin_addr), ntohs(addrin.sin_port));
     }
 
     /* listen on socket */
     if (listen(sockin, max_connections) == -1)
-        err(1, "listen()");
+        serr("listen()");
 
     /* enable acceptfilter (this is only available on FreeBSD) */
     if (want_accf) {
@@ -1115,8 +1299,10 @@ static void parse_commandline(const int argc, char *argv[]) {
         exit(EXIT_SUCCESS);
     }
 
+#ifndef _WIN32
     if (getuid() == 0)
         bindport = 80;
+#endif
 
     custom_hdrs = xstrdup("");
 
@@ -1128,6 +1314,18 @@ static void parse_commandline(const int argc, char *argv[]) {
     if (len > 1)
         if (wwwroot[len - 1] == '/')
             wwwroot[len - 1] = '\0';
+#ifdef _WIN32
+    /* Normalize to forward slashes so paths build cleanly. */
+    {
+        size_t n;
+        len = strlen(wwwroot);
+        if (len > 1 && wwwroot[len - 1] == '\\')
+            wwwroot[len - 1] = '\0';
+        for (n = 0; n < len; n++)
+            if (wwwroot[n] == '\\')
+                wwwroot[n] = '/';
+    }
+#endif
 
     /* walk through the remainder of the arguments (if any) */
     for (i = 2; i < argc; i++) {
@@ -1179,6 +1377,9 @@ static void parse_commandline(const int argc, char *argv[]) {
             default_mimetype = argv[i];
         }
         else if (strcmp(argv[i], "--uid") == 0) {
+#ifdef _WIN32
+            errx(1, "--uid is not supported on Windows");
+#else
             struct passwd *p;
             if (++i >= argc)
                 errx(1, "missing uid after --uid");
@@ -1189,8 +1390,12 @@ static void parse_commandline(const int argc, char *argv[]) {
             if (!p)
                 errx(1, "no such uid: `%s'", argv[i]);
             drop_uid = p->pw_uid;
+#endif
         }
         else if (strcmp(argv[i], "--gid") == 0) {
+#ifdef _WIN32
+            errx(1, "--gid is not supported on Windows");
+#else
             struct group *g;
             if (++i >= argc)
                 errx(1, "missing gid after --gid");
@@ -1202,6 +1407,7 @@ static void parse_commandline(const int argc, char *argv[]) {
                 errx(1, "no such gid: `%s'", argv[i]);
             }
             drop_gid = g->gr_gid;
+#endif
         }
         else if (strcmp(argv[i], "--pidfile") == 0) {
             if (++i >= argc)
@@ -1357,9 +1563,10 @@ static void accept_connection(void) {
     }
 
     if (fd == -1) {
+        int e = sock_errno();
         /* Failed to accept, but try to keep serving existing connections. */
-        if (errno == EMFILE || errno == ENFILE) accepting = 0;
-        warn("accept()");
+        if (e == SOCK_EMFILE || e == SOCK_ENFILE) accepting = 0;
+        swarn("accept()");
         return;
     }
 
@@ -1432,10 +1639,42 @@ static void logencode(const char *src, char *dest) {
 #define CLF_DATE_LEN 29 /* strlen("[10/Oct/2000:13:55:36 -0700]")+1 */
 static char *clf_date(char *dest, const time_t when) {
     time_t when_copy = when;
+#ifdef _WIN32
+    struct tm *lt = localtime(&when_copy);
+    struct tm *gtp;
+    struct tm gt;
+    long off;
+    size_t len;
+
+    /* mingw's strftime() expands %z to the timezone *name*, not the
+     * numeric offset, so format the offset ourselves.
+     */
+    if (lt == NULL) {
+        dest[0] = 0;
+        return dest;
+    }
+    if (strftime(dest, CLF_DATE_LEN, "[%d/%b/%Y:%H:%M:%S ", lt) == 0) {
+        dest[0] = 0;
+        return dest;
+    }
+    /* mktime() evaluates gt as if it were local time, so the difference
+     * against when_copy is the local offset east of UTC in seconds.
+     */
+    gtp = gmtime(&when_copy);
+    off = 0;
+    if (gtp != NULL) {
+        gt = *gtp;
+        off = (long)difftime(when_copy, mktime(&gt));
+    }
+    len = strlen(dest);
+    snprintf(dest + len, CLF_DATE_LEN - len, "%+03ld%02ld]",
+             off / 3600, labs(off % 3600) / 60);
+#else
     if (strftime(dest, CLF_DATE_LEN,
                  "[%d/%b/%Y:%H:%M:%S %z]", localtime(&when_copy)) == 0) {
         dest[0] = 0;
     }
+#endif
     return dest;
 }
 
@@ -1523,7 +1762,7 @@ static void log_connection(const struct connection *conn) {
 static void free_connection(struct connection *conn) {
     if (debug) printf("free_connection(%d)\n", conn->socket);
     log_connection(conn);
-    if (conn->socket != -1) xclose(conn->socket);
+    if (conn->socket != -1) xsclose(conn->socket);
     if (conn->request != NULL) free(conn->request);
     if (conn->method != NULL) free(conn->method);
     if (conn->url != NULL) free(conn->url);
@@ -2058,7 +2297,7 @@ static ssize_t make_sorted_dirlist(const char *path, struct dlent ***output) {
         list[entries]->name = xstrdup(ent->d_name);
         list[entries]->is_dir = S_ISDIR(s.st_mode);
         list[entries]->size = s.st_size;
-        list[entries]->mtime = s.st_mtim.tv_sec;
+        list[entries]->mtime = STAT_MTIME_SEC(s);
         entries++;
     }
     closedir(dir);
@@ -2384,7 +2623,21 @@ static void process_get(struct connection *conn) {
                conn->url, target, mimetype);
 
     /* open file */
-    conn->reply_fd = open(target, O_RDONLY | O_NONBLOCK);
+    conn->reply_fd = open(target, O_RDONLY | O_NONBLOCK | O_BINARY);
+
+#ifdef _WIN32
+    /* On Windows, open() on a directory fails with EACCES.  A directory
+     * request should redirect to a trailing-slash URL like on POSIX.
+     */
+    if (conn->reply_fd == -1 && errno == EACCES && !want_single_file) {
+        struct stat dirstat;
+        if (stat(target, &dirstat) == 0 && S_ISDIR(dirstat.st_mode)) {
+            free(target);
+            redirect(conn, "%s/", conn->url);
+            return;
+        }
+    }
+#endif
     free(target);
 
     if (conn->reply_fd == -1) {
@@ -2616,12 +2869,13 @@ static void poll_recv_request(struct connection *conn) {
                conn->socket, (int)recvd);
     if (recvd < 1) {
         if (recvd == -1) {
-            if (errno == EAGAIN) {
+            int e = sock_errno();
+            if (e == SOCK_EAGAIN) {
                 if (debug) printf("poll_recv_request would have blocked\n");
                 return;
             }
             if (debug) printf("recv(%d) error: %s\n",
-                conn->socket, strerror(errno));
+                conn->socket, sock_errstr(e));
         }
         conn->conn_close = 1;
         conn->state = DONE;
@@ -2678,12 +2932,13 @@ static void poll_send_header(struct connection *conn) {
 
     /* handle any errors (-1) or closure (0) in send() */
     if (sent < 1) {
-        if ((sent == -1) && (errno == EAGAIN)) {
+        if ((sent == -1) && (sock_errno() == SOCK_EAGAIN)) {
             if (debug) printf("poll_send_header would have blocked\n");
             return;
         }
         if (debug && (sent == -1))
-            printf("send(%d) error: %s\n", conn->socket, strerror(errno));
+            printf("send(%d) error: %s\n", conn->socket,
+                sock_errstr(sock_errno()));
         conn->conn_close = 1;
         conn->state = DONE;
         return;
@@ -2806,13 +3061,14 @@ static void poll_send_reply(struct connection *conn)
     /* handle any errors (-1) or closure (0) in send() */
     if (sent < 1) {
         if (sent == -1) {
-            if (errno == EAGAIN) {
+            if (sock_errno() == SOCK_EAGAIN) {
                 if (debug)
                     printf("poll_send_reply would have blocked\n");
                 return;
             }
             if (debug)
-                printf("send(%d) error: %s\n", conn->socket, strerror(errno));
+                printf("send(%d) error: %s\n", conn->socket,
+                    sock_errstr(sock_errno()));
         }
         else if (sent == 0) {
             if (debug)
@@ -2890,17 +3146,27 @@ static void httpd_poll(void) {
                 max_fd, bother_with_timeout ? (int)timeout.tv_sec : 0);
         gettimeofday(&t0, NULL);
     }
+#ifdef _WIN32
+    /* Wake up periodically so that console control events (Ctrl+C, close)
+     * are noticed within a second even while select() has nothing to do.
+     */
+    timeout.tv_sec = 1;
+    select_ret = select(max_fd + 1, &recv_set, &send_set, NULL, &timeout);
+#else
     select_ret = select(max_fd + 1, &recv_set, &send_set, NULL,
         (bother_with_timeout) ? &timeout : NULL);
+#endif
     if (select_ret == 0) {
+#ifndef _WIN32
         if (!bother_with_timeout)
             errx(1, "select() timed out");
+#endif
     }
     if (select_ret == -1) {
-        if (errno == EINTR)
+        if (sock_errno() == SOCK_EINTR)
             return; /* interrupted by signal */
         else
-            err(1, "select() failed");
+            serr("select() failed");
     }
     if (debug) {
         long long sec, usec;
@@ -2957,6 +3223,41 @@ static void httpd_poll(void) {
 }
 
 /* Daemonize helpers. */
+#ifdef _WIN32
+/* Windows has no fork().  Daemonize by relaunching ourselves as a
+ * detached process and letting this instance exit.  The child sees the
+ * marker in its inherited environment and skips the relaunch.
+ */
+#define DAEMON_ENV_VAR "DARKHTTPD_DAEMON_CHILD"
+
+static void daemonize_start(void) {
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+
+    if (getenv(DAEMON_ENV_VAR) != NULL)
+        return; /* we are already the detached child */
+
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+
+    SetEnvironmentVariableA(DAEMON_ENV_VAR, "1");
+    if (!CreateProcessA(NULL, GetCommandLineA(), NULL, NULL, FALSE,
+            DETACHED_PROCESS | CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        errx(1, "cannot daemonize: CreateProcess() failed (error %lu)",
+             (unsigned long)GetLastError());
+    }
+    printf("darkhttpd daemonized, pid %lu\n",
+           (unsigned long)GetProcessId(pi.hProcess));
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    exit(EXIT_SUCCESS);
+}
+
+static void daemonize_finish(void) {
+    /* Nothing to do: the child was created without a console. */
+}
+#else /* !_WIN32 */
 #define PATH_DEVNULL "/dev/null"
 static int lifeline[2] = { -1, -1 };
 static int fd_null = -1;
@@ -3018,6 +3319,7 @@ static void daemonize_finish(void) {
     if (fd_null > 2)
         close(fd_null);
 }
+#endif /* _WIN32 */
 
 /* [->] pidfile helpers, based on FreeBSD src/lib/libutil/pidfile.c,v 1.3
  * Original was copyright (c) 2005 Pawel Jakub Dawidek <pjd@FreeBSD.org>
@@ -3025,6 +3327,24 @@ static void daemonize_finish(void) {
 static int pidfile_fd = -1;
 #define PIDFILE_MODE 0600
 
+#ifdef _WIN32
+/* Byte offset locked by the running daemon.  It sits past the PID text
+ * so pidfile_read() can still read the PID from another process.
+ */
+# define PIDFILE_LOCK_OFS 16
+
+static void pidfile_remove(void) {
+    if (pidfile_fd != -1) {
+        UnlockFile((HANDLE)_get_osfhandle(pidfile_fd),
+                   PIDFILE_LOCK_OFS, 0, 1, 0);
+        xclose(pidfile_fd);
+        pidfile_fd = -1;
+    }
+    /* The file must be closed before it can be deleted on Windows. */
+    if (remove(pidfile_name) != 0)
+        err(1, "remove(pidfile) failed");
+}
+#else
 static void pidfile_remove(void) {
     if (unlink(pidfile_name) == -1)
         err(1, "unlink(pidfile) failed");
@@ -3033,6 +3353,7 @@ static void pidfile_remove(void) {
     xclose(pidfile_fd);
     pidfile_fd = -1;
 }
+#endif
 
 static int pidfile_read(void) {
     char buf[16];
@@ -3056,6 +3377,39 @@ static int pidfile_read(void) {
 }
 
 static void pidfile_create(void) {
+#ifdef _WIN32
+    int fd;
+    char pidstr[16];
+    int pid;
+
+    /* Open the PID file, then hold a byte-range lock on it for the
+     * lifetime of the process; a second instance fails the lock.
+     */
+    fd = open(pidfile_name, O_WRONLY | O_CREAT, PIDFILE_MODE);
+    if (fd == -1)
+        err(1, "can't create pidfile %s", pidfile_name);
+    if (!LockFile((HANDLE)_get_osfhandle(fd), PIDFILE_LOCK_OFS, 0, 1, 0)) {
+        pid = pidfile_read();
+        xclose(fd);
+        errx(1, "daemon already running with PID %d", pid);
+    }
+    pidfile_fd = fd;
+
+    if (ftruncate(fd, 0) == -1) {
+        int error = errno;
+        pidfile_remove();
+        errno = error;
+        err(1, "ftruncate() failed");
+    }
+
+    snprintf(pidstr, sizeof(pidstr), "%d", (int)getpid());
+    if (write(fd, pidstr, strlen(pidstr)) != (ssize_t)strlen(pidstr)) {
+        int error = errno;
+        pidfile_remove();
+        errno = error;
+        err(1, "write() failed");
+    }
+#else
     int error, fd;
     char pidstr[16];
 
@@ -3084,9 +3438,11 @@ static void pidfile_create(void) {
         errno = error;
         err(1, "pwrite() failed");
     }
+#endif
 }
 /* [<-] end of pidfile helpers. */
 
+#ifndef _WIN32
 static void change_root(void) {
     #ifdef HAVE_NON_ROOT_CHROOT
     /* We run this even as root, which should never be a bad thing. */
@@ -3128,11 +3484,30 @@ static void change_root(void) {
         wwwroot[0] = '\0'; /* empty string */
     }
 }
+#endif /* !_WIN32 */
 
 /* Close all sockets and FILEs and exit. */
+#ifndef _WIN32
 static void stop_running(int sig unused) {
     running = 0;
 }
+#else
+/* Called on a separate thread by the console; set running=0 so the
+ * select() loop exits cleanly at its next iteration (1s max).
+ */
+static BOOL WINAPI console_ctrl_handler(DWORD ev) {
+    switch (ev) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        running = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 
 /* Execution starts here. */
 int main(int argc, char **argv) {
@@ -3148,6 +3523,19 @@ int main(int argc, char **argv) {
         xasprintf(&server_hdr, "Server: %s\r\n", pkgname);
     else
         server_hdr = xstrdup("");
+
+#ifdef _WIN32
+    {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+            errx(1, "WSAStartup failed");
+    }
+    /* Daemonize before binding: the relaunched child does the real init,
+     * so the port is never bound twice.
+     */
+    if (want_daemon)
+        daemonize_start();
+#endif
     init_sockin();
 
     /* open logfile */
@@ -3159,21 +3547,33 @@ int main(int argc, char **argv) {
             err(1, "opening logfile: fopen(\"%s\")", logfile_name);
     }
 
+#ifndef _WIN32
     if (want_daemon)
         daemonize_start();
+#endif
 
     /* signals */
+#ifdef _WIN32
+    if (!SetConsoleCtrlHandler(console_ctrl_handler, TRUE))
+        warn("SetConsoleCtrlHandler");
+#else
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
         err(1, "signal(ignore SIGPIPE)");
     if (signal(SIGINT, stop_running) == SIG_ERR)
         err(1, "signal(SIGINT)");
     if (signal(SIGTERM, stop_running) == SIG_ERR)
         err(1, "signal(SIGTERM)");
+#endif
 
     /* security */
     if (want_chroot) {
+#ifdef _WIN32
+        errx(1, "--chroot is not supported on Windows");
+#else
         change_root();
+#endif
     }
+#ifndef _WIN32
     if (drop_gid != INVALID_GID) {
         gid_t list[1];
         list[0] = drop_gid;
@@ -3188,6 +3588,7 @@ int main(int argc, char **argv) {
             err(1, "setuid(%d)", (int)drop_uid);
         printf("set uid to %d\n", (int)drop_uid);
     }
+#endif
 
     /* create pidfile */
     if (pidfile_name) pidfile_create();
@@ -3199,7 +3600,7 @@ int main(int argc, char **argv) {
     while (running) httpd_poll();
 
     /* clean exit */
-    xclose(sockin);
+    xsclose(sockin);
     if (logfile != NULL) fclose(logfile);
     if (pidfile_name) pidfile_remove();
 
@@ -3232,6 +3633,24 @@ int main(int argc, char **argv) {
     }
 
     /* usage stats */
+#ifdef _WIN32
+    {
+        FILETIME created, exited, kernel, user;
+        ULONGLONG u, k;
+
+        GetProcessTimes(GetCurrentProcess(), &created, &exited,
+                        &kernel, &user);
+        u = ((ULONGLONG)user.dwHighDateTime << 32) | user.dwLowDateTime;
+        k = ((ULONGLONG)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+        /* u, k count 100-nanosecond intervals. */
+        printf("CPU time used: %u.%02u user, %u.%02u system\n",
+            (unsigned int)(u / 10000000), (unsigned int)((u / 100000) % 100),
+            (unsigned int)(k / 10000000), (unsigned int)((k / 100000) % 100));
+        printf("Requests: %llu\n", llu(num_requests));
+        printf("Bytes: %llu in, %llu out\n", llu(total_in), llu(total_out));
+        WSACleanup();
+    }
+#else
     {
         struct rusage r;
 
@@ -3245,6 +3664,7 @@ int main(int argc, char **argv) {
         printf("Requests: %llu\n", llu(num_requests));
         printf("Bytes: %llu in, %llu out\n", llu(total_in), llu(total_out));
     }
+#endif
 
     return 0;
 }
