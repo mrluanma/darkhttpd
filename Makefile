@@ -9,7 +9,7 @@ darkhttpd: darkhttpd.c
 
 # Native Windows build (MinGW-w64, e.g. w64devkit).  Targets Windows XP+.
 darkhttpd.exe: darkhttpd.c
-	$(CC) $(CFLAGS) $(LDFLAGS) darkhttpd.c -o $@ -lws2_32
+	$(CC) $(CFLAGS) $(LDFLAGS) darkhttpd.c -o $@ -lws2_32 -lshell32
 
 test:
 	$(MAKE) -C devel

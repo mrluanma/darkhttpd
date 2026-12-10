@@ -59,6 +59,7 @@ static const int debug = 1;
 # include <winsock2.h>
 # include <ws2tcpip.h>
 # include <windows.h>
+# include <shellapi.h>
 # include <sys/time.h>
 # include <sys/types.h>
 # include <sys/stat.h>
@@ -3624,9 +3625,10 @@ static void httpd_poll(void) {
 #define DAEMON_ENV_VAR "DARKHTTPD_DAEMON_CHILD"
 
 static void daemonize_start(void) {
-    STARTUPINFOA si;
+    STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    char *cmdline;
+    LPWSTR cmdline;
+    size_t cmdlen;
 
     if (getenv(DAEMON_ENV_VAR) != NULL)
         return; /* we are already the detached child */
@@ -3638,9 +3640,11 @@ static void daemonize_start(void) {
     /* lpCommandLine must be a writable buffer; the string GetCommandLine
      * returns is not guaranteed to be.
      */
-    cmdline = xstrdup(GetCommandLineA());
+    cmdlen = wcslen(GetCommandLineW()) + 1;
+    cmdline = xmalloc(cmdlen * sizeof(WCHAR));
+    memcpy(cmdline, GetCommandLineW(), cmdlen * sizeof(WCHAR));
     SetEnvironmentVariableA(DAEMON_ENV_VAR, "1");
-    if (!CreateProcessA(NULL, cmdline, NULL, NULL, FALSE,
+    if (!CreateProcessW(NULL, cmdline, NULL, NULL, FALSE,
             DETACHED_PROCESS | CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         errx(1, "cannot daemonize: CreateProcess() failed (error %lu)",
              (unsigned long)GetLastError());
@@ -3910,6 +3914,24 @@ static BOOL WINAPI console_ctrl_handler(DWORD ev) {
 
 /* Execution starts here. */
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    /* argv[] from main() arrives ANSI-mangled; rebuild it as UTF-8 from
+     * the wide command line so non-ASCII arguments work.
+     */
+    {
+        int wargc = 0, i;
+        LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+
+        if (wargv == NULL)
+            err(1, "CommandLineToArgvW");
+        argv = xmalloc(sizeof(char *) * ((size_t)wargc + 1));
+        for (i = 0; i < wargc; i++)
+            argv[i] = w8u(wargv[i]);
+        argv[wargc] = NULL;
+        argc = wargc;
+        LocalFree(wargv);
+    }
+#endif
     printf("%s, %s.\n", pkgname, copyright);
     parse_default_extension_map();
     parse_commandline(argc, argv);
