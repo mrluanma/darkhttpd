@@ -347,14 +347,36 @@ static int inet_pton6(const char *src, struct in6_addr *dst) {
     return 1;
 }
 
-static int inet_pton(const int af, const char *src, void *dst) {
-    if (af == AF_INET) {
-        struct in_addr *a = (struct in_addr *)dst;
-        a->s_addr = inet_addr(src);
-        /* inet_addr() reports INADDR_NONE for "255.255.255.255" too. */
-        return (a->s_addr != INADDR_NONE ||
-                strcmp(src, "255.255.255.255") == 0) ? 1 : 0;
+/* Strict dotted-quad parser: exactly four decimal 0-255 groups.
+ * inet_addr() is laxer than inet_pton(), accepting shorthand ("127.1"),
+ * hex and octal forms, so it can't stand in here.
+ */
+static int inet_pton4(const char *src, struct in_addr *dst) {
+    unsigned char a[4];
+    const char *p = src;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        unsigned int v = 0;
+        if (*p < '0' || *p > '9') return 0;
+        do {
+            v = v * 10 + (unsigned int)(*p++ - '0');
+            if (v > 255) return 0;
+        } while (*p >= '0' && *p <= '9');
+        a[i] = (unsigned char)v;
+        if (i == 3) break;
+        if (*p != '.') return 0;
+        p++;
     }
+    if (*p != 0) return 0;
+    dst->s_addr = htonl((u_long)a[0] << 24 | (u_long)a[1] << 16 |
+                        (u_long)a[2] << 8  | (u_long)a[3]);
+    return 1;
+}
+
+static int inet_pton(const int af, const char *src, void *dst) {
+    if (af == AF_INET)
+        return inet_pton4(src, (struct in_addr *)dst);
     if (af == AF_INET6)
         return inet_pton6(src, (struct in6_addr *)dst);
     return -1;
@@ -1218,9 +1240,11 @@ static void init_sockin(void) {
 #endif
     {
         memset(&addrin, 0, sizeof(addrin));
-        addrin.sin_addr.s_addr = bindaddr ? inet_addr(bindaddr) : INADDR_ANY;
-        if (addrin.sin_addr.s_addr == (in_addr_t)INADDR_NONE)
-            errx(1, "malformed --addr argument");
+        if (bindaddr) {
+            if (inet_pton(AF_INET, bindaddr, &addrin.sin_addr) != 1)
+                errx(1, "malformed --addr argument");
+        } else
+            addrin.sin_addr.s_addr = INADDR_ANY;
         sockin = socket(PF_INET, SOCK_STREAM, 0);
     }
 
