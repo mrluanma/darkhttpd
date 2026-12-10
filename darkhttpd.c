@@ -24,8 +24,9 @@ static const char
 /* Possible build options: -DDEBUG -DNO_IPV6 */
 
 #ifdef _WIN32
-/* Windows XP has no inet_ntop()/inet_pton() - IPv4 only. */
-# define NO_IPV6
+/* Windows XP has no inet_ntop()/inet_pton() - see the shims in the
+ * _WIN32 compatibility section below.
+ */
 #endif
 
 #ifndef NO_IPV6
@@ -252,16 +253,185 @@ static char *strcasestr(const char *haystack, const char *needle) {
     return NULL;
 }
 
-/* inet_pton() only exists in ws2_32 on Vista+; IPv4-only version for XP. */
-static int inet_pton(const int af, const char *src, void *dst) {
-    struct in_addr *a = (struct in_addr *)dst;
+/* inet_pton()/inet_ntop() only exist in ws2_32 on Vista+; self-contained
+ * versions for XP follow.  inet_pton() returns 1 on success, 0 on a
+ * malformed address, -1 on an unsupported family, like the real thing.
+ */
+static int inet_pton6(const char *src, struct in6_addr *dst) {
+    unsigned char tmp[16];
+    const char *p = src;
+    unsigned char *tp = tmp;
+    unsigned char *const endp = tmp + sizeof(tmp);
+    unsigned char *colonp = NULL;
 
-    if (af != AF_INET)
-        return 0;
-    a->s_addr = inet_addr(src);
-    /* inet_addr() reports INADDR_NONE for "255.255.255.255" too. */
-    return (a->s_addr != INADDR_NONE ||
-            strcmp(src, "255.255.255.255") == 0) ? 1 : 0;
+    memset(tmp, 0, sizeof(tmp));
+    for (;;) {
+        const char *e = p;
+        int has_dot = 0;
+        unsigned long val = 0;
+
+        /* find the end of this component */
+        while (*e && *e != ':') {
+            if (*e == '.') has_dot = 1;
+            e++;
+        }
+
+        if (e == p) {
+            /* empty component: only legal as the start of "::" */
+            if (*p != ':' || colonp != NULL || p[1] != ':')
+                return 0;
+            colonp = tp;
+            p += 2;
+            if (*p == 0) break;
+            continue;
+        }
+
+        if (has_dot) {
+            /* trailing dotted-quad IPv4 tail */
+            const char *q = p;
+            int i;
+            for (i = 0; i < 4; i++) {
+                unsigned int v = 0;
+                if (q >= e || *q < '0' || *q > '9') return 0;
+                while (q < e && *q >= '0' && *q <= '9') {
+                    v = v * 10 + (unsigned int)(*q - '0');
+                    if (v > 255) return 0;
+                    q++;
+                }
+                if (tp >= endp) return 0;
+                *tp++ = (unsigned char)v;
+                if (i < 3) {
+                    if (q >= e || *q != '.') return 0;
+                    q++;
+                }
+            }
+            if (q != e || *e != 0) return 0;
+            break;
+        }
+
+        /* hex group, at most 4 digits */
+        if (e - p > 4) return 0;
+        while (p < e) {
+            unsigned int d;
+            char c = *p++;
+            if (c >= '0' && c <= '9') d = (unsigned int)(c - '0');
+            else if (c >= 'a' && c <= 'f') d = (unsigned int)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = (unsigned int)(c - 'A' + 10);
+            else return 0;
+            val = (val << 4) | d;
+        }
+        if (tp + 2 > endp) return 0;
+        *tp++ = (unsigned char)(val >> 8);
+        *tp++ = (unsigned char)val;
+
+        if (*p == 0) break;
+        p++; /* skip ':' */
+        if (*p == ':') {
+            if (colonp != NULL) return 0; /* only one "::" allowed */
+            colonp = tp;
+            p++;
+            if (*p == 0) break;
+        } else if (*p == 0)
+            return 0; /* trailing ":" */
+    }
+
+    if (colonp != NULL) {
+        /* expand the "::" gap so the tail lands at the end */
+        size_t n = (size_t)(tp - colonp);
+        memmove(endp - n, colonp, n);
+        memset(colonp, 0, (size_t)(endp - tp));
+        tp = endp;
+    }
+    if (tp != endp) return 0;
+    memcpy(dst, tmp, sizeof(tmp));
+    return 1;
+}
+
+static int inet_pton(const int af, const char *src, void *dst) {
+    if (af == AF_INET) {
+        struct in_addr *a = (struct in_addr *)dst;
+        a->s_addr = inet_addr(src);
+        /* inet_addr() reports INADDR_NONE for "255.255.255.255" too. */
+        return (a->s_addr != INADDR_NONE ||
+                strcmp(src, "255.255.255.255") == 0) ? 1 : 0;
+    }
+    if (af == AF_INET6)
+        return inet_pton6(src, (struct in6_addr *)dst);
+    return -1;
+}
+
+static const char *inet_ntop6(const struct in6_addr *src,
+                              char *dst, size_t size) {
+    unsigned short w[8];
+    int i, best = -1, bestlen = 0;
+    char *out = dst;
+    size_t left = size;
+
+    for (i = 0; i < 8; i++)
+        w[i] = (unsigned short)((src->s6_addr[2*i] << 8) |
+                                src->s6_addr[2*i + 1]);
+
+    /* IPv4-mapped and IPv4-compatible forms print the tail dotted. */
+    if (w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0 &&
+        (w[5] == 0xffff || (w[5] == 0 && (w[6] != 0 || w[7] > 1)))) {
+        int n = snprintf(dst, size, "%s%u.%u.%u.%u",
+            w[5] == 0xffff ? "::ffff:" : "::",
+            src->s6_addr[12], src->s6_addr[13],
+            src->s6_addr[14], src->s6_addr[15]);
+        return (n < 0 || (size_t)n >= size) ? NULL : dst;
+    }
+
+    /* find the longest run of zero groups (ties go to the first) */
+    for (i = 0; i < 8; ) {
+        if (w[i] != 0) { i++; continue; }
+        {
+            int j = i;
+            while (j < 8 && w[j] == 0) j++;
+            if (j - i > bestlen) { best = i; bestlen = j - i; }
+            i = j;
+        }
+    }
+    if (bestlen < 2) best = -1; /* don't compress a lone zero group */
+
+    for (i = 0; i < 8; i++) {
+        int n;
+        if (i == best) {
+            n = snprintf(out, left, ":");
+            i += bestlen - 1;
+            if (i >= 7) {
+                /* run reaches the end: emit the second ':' */
+                if (n >= 0 && (size_t)n < left) {
+                    out += n;
+                    left -= (size_t)n;
+                    n = snprintf(out, left, ":");
+                }
+            }
+        }
+        else
+            n = snprintf(out, left, "%s%x", i == 0 ? "" : ":", w[i]);
+        if (n < 0 || (size_t)n >= left)
+            return NULL;
+        out += n;
+        left -= (size_t)n;
+    }
+    return dst;
+}
+
+static const char *inet_ntop(const int af, const void *src,
+                             char *dst, size_t size) {
+    if (af == AF_INET) {
+        const char *s = inet_ntoa(*(const struct in_addr *)src);
+        if (s == NULL || strlen(s) + 1 > size) {
+            WSASetLastError(s ? WSAEINVAL : WSAEFAULT);
+            return NULL;
+        }
+        memcpy(dst, s, strlen(s) + 1);
+        return dst;
+    }
+    if (af == AF_INET6)
+        return inet_ntop6((const struct in6_addr *)src, dst, size);
+    WSASetLastError(WSAEAFNOSUPPORT);
+    return NULL;
 }
 
 #else /* !_WIN32 -> POSIX */
@@ -1068,7 +1238,14 @@ static void init_sockin(void) {
         sockopt = 0;
         if (setsockopt(sockin, IPPROTO_IPV6, IPV6_V6ONLY,
                 SOCKOPT_CAST &sockopt, sizeof (sockopt)) < 0)
+#ifdef _WIN32
+            /* Windows XP doesn't know IPV6_V6ONLY; its separate
+             * stacks make the socket IPv6-only anyway.
+             */
+            swarn("setsockopt (IPV6_V6ONLY)");
+#else
             serr("setsockopt (IPV6_V6ONLY)");
+#endif
     }
 #endif
 
