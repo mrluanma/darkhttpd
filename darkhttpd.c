@@ -1850,6 +1850,11 @@ static char *clf_date(char *dest, const time_t when) {
     off = 0;
     if (gtp != NULL) {
         gt = *gtp;
+        /* Let mktime() decide whether DST applies: gmtime() reports
+         * tm_isdst=0, which would make the offset wrong by an hour
+         * whenever the local zone is observing DST.
+         */
+        gt.tm_isdst = -1;
         off = (long)difftime(when_copy, mktime(&gt));
     }
     len = strlen(dest);
