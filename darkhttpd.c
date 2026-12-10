@@ -907,6 +907,15 @@ static char *make_safe_url(char *const url) {
     if (*src != '/')
         return NULL;
 
+#ifdef _WIN32
+    /* On Windows '\' is also a path separator and "name:stream" opens an
+     * alternate data stream; both would slip past the '/'-based checks
+     * below, so reject such URLs outright.
+     */
+    if (strpbrk(url, "\\:") != NULL)
+        return NULL;
+#endif
+
     /* Fast case: skip until first double-slash or dot-dir. */
     for ( ; *src; ++src) {
         if (*src == '/') {
