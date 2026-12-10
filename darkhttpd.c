@@ -23,12 +23,6 @@ static const char
 
 /* Possible build options: -DDEBUG -DNO_IPV6 */
 
-#ifdef _WIN32
-/* Windows XP has no inet_ntop()/inet_pton() - see the shims in the
- * _WIN32 compatibility section below.
- */
-#endif
-
 #ifndef NO_IPV6
 # define HAVE_INET6
 #endif
