@@ -776,10 +776,11 @@ static void xclose(const int fd) {
 static void xsclose(const int sock) {
 #ifdef _WIN32
     if (closesocket(sock) == SOCKET_ERROR)
+        serr("closesocket()");
 #else
     if (close(sock) == -1)
-#endif
         err(1, "close()");
+#endif
 }
 
 /* malloc that dies if it can't allocate. */
