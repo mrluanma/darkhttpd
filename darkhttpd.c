@@ -197,6 +197,7 @@ typedef int uid_t;
 typedef int gid_t;
 #define in_addr_t u_long
 #define getpid _getpid
+typedef SOCKET sock_t;  /* unlike fds, SOCKET is uintptr-wide on x64 */
 
 #ifndef O_NONBLOCK
 # define O_NONBLOCK 0
@@ -464,6 +465,7 @@ static const char *inet_ntop(const int af, const void *src,
 #define SOCK_EMFILE      EMFILE
 #define SOCK_ENFILE      ENFILE
 #define sock_errstr      strerror
+typedef int sock_t;
 
 #define STAT_MTIME_SEC(st) ((st).st_mtim.tv_sec)
 #define SOCKOPT_CAST /* empty */
@@ -597,7 +599,7 @@ static LIST_HEAD(conn_list_head, connection) connlist =
 struct connection {
     LIST_ENTRY(connection) entries;
 
-    int socket;
+    sock_t socket;
 #ifdef HAVE_INET6
     struct in6_addr client;
 #else
@@ -675,7 +677,7 @@ static const char *index_name = "index.html";
 static int no_listing = 0;
 static int humanize_sizes = 0;      /* --human-readable */
 
-static int sockin = -1;             /* socket to accept connections from */
+static sock_t sockin = -1;          /* socket to accept connections from */
 #ifdef HAVE_INET6
 static int inet6 = 0;               /* whether the socket uses inet6 */
 #endif
@@ -776,7 +778,7 @@ static void xclose(const int fd) {
 /* closesocket() that dies on error.  Sockets aren't file descriptors on
  * Windows, so they need a different close call.
  */
-static void xsclose(const int sock) {
+static void xsclose(const sock_t sock) {
 #ifdef _WIN32
     if (closesocket(sock) == SOCKET_ERROR)
         serr("closesocket()");
@@ -892,7 +894,7 @@ static void appendf(struct apbuf *buf, const char *format, ...) {
 }
 
 /* Make the specified socket non-blocking. */
-static void nonblock_socket(const int sock) {
+static void nonblock_socket(const sock_t sock) {
 #ifdef _WIN32
     u_long nonblock = 1;
 
@@ -1770,7 +1772,7 @@ static void accept_connection(void) {
 #endif
     socklen_t sin_size;
     struct connection *conn;
-    int fd;
+    sock_t fd;
 
 #ifdef HAVE_INET6
     if (inet6) {
@@ -1819,14 +1821,14 @@ static void accept_connection(void) {
             printf("accepted connection from [%s]:%u (fd %d)\n",
                    get_address_text(&addrin6.sin6_addr),
                    ntohs(addrin6.sin6_port),
-                   conn->socket);
+                   (int)conn->socket);
         } else
 #endif
         {
             printf("accepted connection from %s:%u (fd %d)\n",
                    inet_ntoa(addrin.sin_addr),
                    ntohs(addrin.sin_port),
-                   conn->socket);
+                   (int)conn->socket);
         }
     }
 
@@ -1992,7 +1994,7 @@ static void log_connection(const struct connection *conn) {
 
 /* Log a connection, then cleanly deallocate its internals. */
 static void free_connection(struct connection *conn) {
-    if (debug) printf("free_connection(%d)\n", conn->socket);
+    if (debug) printf("free_connection(%d)\n", (int)conn->socket);
     log_connection(conn);
     if (conn->socket != -1) xsclose(conn->socket);
     if (conn->request != NULL) free(conn->request);
@@ -2011,9 +2013,9 @@ static void free_connection(struct connection *conn) {
 
 /* Recycle a finished connection for HTTP/1.1 Keep-Alive. */
 static void recycle_connection(struct connection *conn) {
-    int socket_tmp = conn->socket;
+    sock_t socket_tmp = conn->socket;
     if (debug)
-        printf("recycle_connection(%d)\n", socket_tmp);
+        printf("recycle_connection(%d)\n", (int)socket_tmp);
     conn->socket = -1; /* so free_connection() doesn't close it */
     free_connection(conn);
     conn->socket = socket_tmp;
@@ -2065,7 +2067,7 @@ static void poll_check_timeout(struct connection *conn) {
         if (now - conn->last_active >= timeout_secs) {
             if (debug)
                 printf("poll_check_timeout(%d) closing connection\n",
-                       conn->socket);
+                       (int)conn->socket);
             conn->conn_close = 1;
             conn->state = DONE;
         }
@@ -3098,7 +3100,7 @@ static void poll_recv_request(struct connection *conn) {
     recvd = recv(conn->socket, buf, sizeof(buf), 0);
     if (debug)
         printf("poll_recv_request(%d) got %d bytes\n",
-               conn->socket, (int)recvd);
+               (int)conn->socket, (int)recvd);
     if (recvd < 1) {
         if (recvd == -1) {
             int e = sock_errno();
@@ -3107,7 +3109,7 @@ static void poll_recv_request(struct connection *conn) {
                 return;
             }
             if (debug) printf("recv(%d) error: %s\n",
-                conn->socket, sock_errstr(e));
+                (int)conn->socket, sock_errstr(e));
         }
         conn->conn_close = 1;
         conn->state = DONE;
@@ -3160,7 +3162,7 @@ static void poll_send_header(struct connection *conn) {
     conn->last_active = now;
     if (debug)
         printf("poll_send_header(%d) sent %d bytes\n",
-               conn->socket, (int)sent);
+               (int)conn->socket, (int)sent);
 
     /* handle any errors (-1) or closure (0) in send() */
     if (sent < 1) {
@@ -3169,7 +3171,7 @@ static void poll_send_header(struct connection *conn) {
             return;
         }
         if (debug && (sent == -1))
-            printf("send(%d) error: %s\n", conn->socket,
+            printf("send(%d) error: %s\n", (int)conn->socket,
                 sock_errstr(sock_errno()));
         conn->conn_close = 1;
         conn->state = DONE;
@@ -3201,7 +3203,7 @@ static void poll_send_header(struct connection *conn) {
  *
  * TODO: send headers with sendfile(), this will result in fewer packets.
  */
-static ssize_t send_from_file(const int s, const int fd,
+static ssize_t send_from_file(const sock_t s, const int fd,
         off_t ofs, size_t size) {
 #ifdef __FreeBSD__
     off_t sent;
@@ -3286,7 +3288,7 @@ static void poll_send_reply(struct connection *conn)
     conn->last_active = now;
     if (debug)
         printf("poll_send_reply(%d) sent %d: %llu+[%llu-%llu] of %llu\n",
-               conn->socket, (int)sent, llu(conn->reply_start),
+               (int)conn->socket, (int)sent, llu(conn->reply_start),
                llu(conn->reply_sent), llu(conn->reply_sent + sent - 1),
                llu(conn->reply_length));
 
@@ -3299,12 +3301,12 @@ static void poll_send_reply(struct connection *conn)
                 return;
             }
             if (debug)
-                printf("send(%d) error: %s\n", conn->socket,
+                printf("send(%d) error: %s\n", (int)conn->socket,
                     sock_errstr(sock_errno()));
         }
         else if (sent == 0) {
             if (debug)
-                printf("send(%d) closure\n", conn->socket);
+                printf("send(%d) closure\n", (int)conn->socket);
         }
         conn->conn_close = 1;
         conn->state = DONE;
@@ -3338,8 +3340,8 @@ static void httpd_poll(void) {
 
     /* set recv/send fd_sets */
 #define MAX_FD_SET(sock, fdset) do { FD_SET(sock,fdset); \
-                                max_fd = (max_fd<sock) ? sock : max_fd; } \
-                                while (0)
+                            max_fd = (max_fd<(int)(sock)) ? (int)(sock) : \
+                            max_fd; } while (0)
     if (accepting) MAX_FD_SET(sockin, &recv_set);
 
     LIST_FOREACH_SAFE(conn, &connlist, entries, next) {
