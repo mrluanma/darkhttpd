@@ -192,6 +192,8 @@ typedef int gid_t;
 #define in_addr_t u_long
 #define getpid _getpid
 typedef SOCKET sock_t;  /* unlike fds, SOCKET is uintptr-wide on x64 */
+typedef struct _stat64 fs_stat_t;
+typedef _WDIR fs_dirstream;
 
 #ifndef O_NONBLOCK
 # define O_NONBLOCK 0
@@ -460,6 +462,8 @@ static const char *inet_ntop(const int af, const void *src,
 #define SOCK_ENFILE      ENFILE
 #define sock_errstr      strerror
 typedef int sock_t;
+typedef struct stat fs_stat_t;
+typedef DIR fs_dirstream;
 
 #define STAT_MTIME_SEC(st) ((st).st_mtim.tv_sec)
 #define SOCKOPT_CAST /* empty */
@@ -806,6 +810,156 @@ static char *xstrdup(const char *src) {
     char *dest = xmalloc(len);
     memcpy(dest, src, len);
     return dest;
+}
+
+/* fs_* - filesystem entry points taking UTF-8 paths on every platform.
+ * On Windows the path is converted to UTF-16 and the wide MSVCRT API is
+ * used; on POSIX paths are passed through as-is.
+ */
+#ifdef _WIN32
+
+/* UTF-8 -> UTF-16 (malloc'd).  NULL on malformed input. */
+static WCHAR *u8w(const char *s) {
+    WCHAR *w;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                s, -1, NULL, 0);
+    if (n == 0)
+        return NULL;
+    w = xmalloc((size_t)n * sizeof(WCHAR));
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                            s, -1, w, n) == 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+/* UTF-16 -> UTF-8 (malloc'd).  NULL on failure. */
+static char *w8u(const WCHAR *w) {
+    char *s;
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (n == 0)
+        return NULL;
+    s = xmalloc((size_t)n);
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL) == 0) {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+#endif /* _WIN32 */
+
+static int fs_open(const char *path, int flags, int mode) {
+#ifdef _WIN32
+    WCHAR *w = u8w(path);
+    int fd;
+    if (w == NULL) {
+        errno = ENOENT; /* a malformed path can never exist */
+        return -1;
+    }
+    fd = _wopen(w, flags, mode);
+    free(w);
+    return fd;
+#else
+    return open(path, flags, mode);
+#endif
+}
+
+static int fs_stat(const char *path, fs_stat_t *st) {
+#ifdef _WIN32
+    WCHAR *w = u8w(path);
+    int ret;
+    if (w == NULL) {
+        errno = ENOENT;
+        return -1;
+    }
+    ret = _wstat64(w, st);
+    free(w);
+    return ret;
+#else
+    return stat(path, st);
+#endif
+}
+
+static int fs_fstat(const int fd, fs_stat_t *st) {
+#ifdef _WIN32
+    return _fstat64(fd, st);
+#else
+    return fstat(fd, st);
+#endif
+}
+
+static FILE *fs_fopen(const char *path, const char *mode) {
+#ifdef _WIN32
+    WCHAR *wpath = u8w(path);
+    WCHAR *wmode = u8w(mode);
+    FILE *fp = NULL;
+    if (wpath != NULL && wmode != NULL)
+        fp = _wfopen(wpath, wmode);
+    else
+        errno = ENOENT;
+    free(wpath);
+    free(wmode);
+    return fp;
+#else
+    return fopen(path, mode);
+#endif
+}
+
+#ifdef _WIN32
+/* Only used by the Windows pidfile_remove(). */
+static int fs_remove(const char *path) {
+    WCHAR *w = u8w(path);
+    int ret;
+    if (w == NULL) {
+        errno = ENOENT;
+        return -1;
+    }
+    ret = _wremove(w);
+    free(w);
+    return ret;
+}
+#endif
+
+static fs_dirstream *fs_opendir(const char *path) {
+#ifdef _WIN32
+    WCHAR *w = u8w(path);
+    fs_dirstream *d;
+    if (w == NULL) {
+        errno = ENOENT;
+        return NULL;
+    }
+    d = _wopendir(w);
+    free(w);
+    return d;
+#else
+    return opendir(path);
+#endif
+}
+
+/* Returns the next entry name as a malloc'd UTF-8 string, or NULL at
+ * the end of the directory.  Caller frees.
+ */
+static char *fs_readdir_name(fs_dirstream *d) {
+#ifdef _WIN32
+    struct _wdirent *ent = _wreaddir(d);
+    if (ent == NULL)
+        return NULL;
+    return w8u(ent->d_name);
+#else
+    struct dirent *ent = readdir(d);
+    if (ent == NULL)
+        return NULL;
+    return xstrdup(ent->d_name);
+#endif
+}
+
+static void fs_closedir(fs_dirstream *d) {
+#ifdef _WIN32
+    _wclosedir(d);
+#else
+    closedir(d);
+#endif
 }
 
 /* vasprintf() that dies if it fails. */
@@ -1158,7 +1312,7 @@ static char *read_line(FILE *fp) {
  */
 static void parse_extension_map_file(const char *filename) {
     char *buf;
-    FILE *fp = fopen(filename, "rb");
+    FILE *fp = fs_fopen(filename, "rb");
 
     if (fp == NULL)
         err(1, "fopen(\"%s\")", filename);
@@ -1248,7 +1402,7 @@ static void init_sockin(void) {
         sockin = socket(PF_INET, SOCK_STREAM, 0);
     }
 
-    if (sockin == -1)
+    if (sockin == (sock_t)-1)
         serr("socket()");
 
     /* reuse address */
@@ -1781,7 +1935,7 @@ static void accept_connection(void) {
         fd = accept(sockin, (struct sockaddr *)&addrin, &sin_size);
     }
 
-    if (fd == -1) {
+    if (fd == (sock_t)-1) {
         int e = sock_errno();
         /* Failed to accept, but try to keep serving existing connections. */
         if (e == SOCK_EMFILE || e == SOCK_ENFILE) accepting = 0;
@@ -1990,7 +2144,7 @@ static void log_connection(const struct connection *conn) {
 static void free_connection(struct connection *conn) {
     if (debug) printf("free_connection(%d)\n", (int)conn->socket);
     log_connection(conn);
-    if (conn->socket != -1) xsclose(conn->socket);
+    if (conn->socket != (sock_t)-1) xsclose(conn->socket);
     if (conn->request != NULL) free(conn->request);
     if (conn->method != NULL) free(conn->method);
     if (conn->url != NULL) free(conn->url);
@@ -2461,8 +2615,8 @@ static int parse_request(struct connection *conn) {
 }
 
 static int file_exists(const char *path) {
-    struct stat filestat;
-    if ((stat(path, &filestat) == -1) && (errno == ENOENT))
+    fs_stat_t filestat;
+    if ((fs_stat(path, &filestat) == -1) && (errno == ENOENT))
         return 0;
     else
         return 1;
@@ -2484,15 +2638,15 @@ static int dlent_cmp(const void *a, const void *b) {
  * Returns number of entries, or -1 if error occurs.
  */
 static ssize_t make_sorted_dirlist(const char *path, struct dlent ***output) {
-    DIR *dir;
-    struct dirent *ent;
+    fs_dirstream *dir;
+    char *name;
     size_t entries = 0;
     size_t pool = 128;
     char *currname;
     struct dlent **list = NULL;
     size_t pathlen;
 
-    dir = opendir(path);
+    dir = fs_opendir(path);
     if (dir == NULL)
         return -1;
 
@@ -2502,33 +2656,41 @@ static ssize_t make_sorted_dirlist(const char *path, struct dlent ***output) {
     list = xmalloc(sizeof(struct dlent*) * pool);
 
     /* construct list */
-    while ((ent = readdir(dir)) != NULL) {
-        struct stat s;
+    while ((name = fs_readdir_name(dir)) != NULL) {
+        fs_stat_t s;
         size_t namelen;
 
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+            free(name);
             continue; /* skip "." and ".." */
-        if (want_hide_dotfiles && ent->d_name[0] == '.')
+        }
+        if (want_hide_dotfiles && name[0] == '.') {
+            free(name);
             continue;
-        namelen = strlen(ent->d_name);
+        }
+        namelen = strlen(name);
         // We can't trust the compile-time MAXNAMLEN at runtime.
-        if (namelen > MAXNAMLEN)
+        if (namelen > MAXNAMLEN) {
+            free(name);
             continue; /* skip overly long filenames */
-        memcpy(currname + pathlen, ent->d_name, namelen + 1);
-        if (stat(currname, &s) == -1)
+        }
+        memcpy(currname + pathlen, name, namelen + 1);
+        if (fs_stat(currname, &s) == -1) {
+            free(name);
             continue; /* skip un-stat-able files */
+        }
         if (entries == pool) {
             pool *= 2;
             list = xrealloc(list, sizeof(struct dlent*) * pool);
         }
         list[entries] = xmalloc(sizeof(struct dlent));
-        list[entries]->name = xstrdup(ent->d_name);
+        list[entries]->name = name;
         list[entries]->is_dir = S_ISDIR(s.st_mode);
         list[entries]->size = s.st_size;
         list[entries]->mtime = STAT_MTIME_SEC(s);
         entries++;
     }
-    closedir(dir);
+    fs_closedir(dir);
     free(currname);
     qsort(list, entries, sizeof(struct dlent*), dlent_cmp);
     *output = list;
@@ -2757,7 +2919,7 @@ static void process_get(struct connection *conn) {
     char date[DATE_LEN], lastmod[DATE_LEN];
     const char *mimetype = NULL;
     const char *forward_to = NULL;
-    struct stat filestat;
+    fs_stat_t filestat;
 
     /* strip out query params */
     if ((end = strchr(conn->url, '?')) != NULL)
@@ -2851,15 +3013,15 @@ static void process_get(struct connection *conn) {
                conn->url, target, mimetype);
 
     /* open file */
-    conn->reply_fd = open(target, O_RDONLY | O_NONBLOCK | O_BINARY);
+    conn->reply_fd = fs_open(target, O_RDONLY | O_NONBLOCK | O_BINARY, 0);
 
 #ifdef _WIN32
     /* On Windows, open() on a directory fails with EACCES.  A directory
      * request should redirect to a trailing-slash URL like on POSIX.
      */
     if (conn->reply_fd == -1 && errno == EACCES && !want_single_file) {
-        struct stat dirstat;
-        if (stat(target, &dirstat) == 0 && S_ISDIR(dirstat.st_mode)) {
+        fs_stat_t dirstat;
+        if (fs_stat(target, &dirstat) == 0 && S_ISDIR(dirstat.st_mode)) {
             free(target);
             redirect(conn, "%s/", conn->url);
             return;
@@ -2885,7 +3047,7 @@ static void process_get(struct connection *conn) {
     }
 
     /* stat the file */
-    if (fstat(conn->reply_fd, &filestat) == -1) {
+    if (fs_fstat(conn->reply_fd, &filestat) == -1) {
         default_reply(conn, 500, "Internal Server Error",
             "fstat() failed: %s.", strerror(errno));
         return;
@@ -3578,7 +3740,7 @@ static void pidfile_remove(void) {
         pidfile_fd = -1;
     }
     /* The file must be closed before it can be deleted on Windows. */
-    if (remove(pidfile_name) != 0)
+    if (fs_remove(pidfile_name) != 0)
         err(1, "remove(pidfile) failed");
 }
 #else
@@ -3597,7 +3759,7 @@ static int pidfile_read(void) {
     int fd, i;
     long long pid;
 
-    fd = open(pidfile_name, O_RDONLY);
+    fd = fs_open(pidfile_name, O_RDONLY, 0);
     if (fd == -1)
         err(1, " after create failed");
 
@@ -3622,7 +3784,7 @@ static void pidfile_create(void) {
     /* Open the PID file, then hold a byte-range lock on it for the
      * lifetime of the process; a second instance fails the lock.
      */
-    fd = open(pidfile_name, O_WRONLY | O_CREAT, PIDFILE_MODE);
+    fd = fs_open(pidfile_name, O_WRONLY | O_CREAT, PIDFILE_MODE);
     if (fd == -1)
         err(1, "can't create pidfile %s", pidfile_name);
     if (!LockFile((HANDLE)_get_osfhandle(fd), PIDFILE_LOCK_OFS, 0, 1, 0)) {
@@ -3779,7 +3941,7 @@ int main(int argc, char **argv) {
     if (logfile_name == NULL)
         logfile = stdout;
     else {
-        logfile = fopen(logfile_name, "ab");
+        logfile = fs_fopen(logfile_name, "ab");
         if (logfile == NULL)
             err(1, "opening logfile: fopen(\"%s\")", logfile_name);
     }
