@@ -3470,6 +3470,7 @@ static void httpd_poll(void) {
 static void daemonize_start(void) {
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
+    char *cmdline;
 
     if (getenv(DAEMON_ENV_VAR) != NULL)
         return; /* we are already the detached child */
@@ -3478,12 +3479,17 @@ static void daemonize_start(void) {
     si.cb = sizeof(si);
     memset(&pi, 0, sizeof(pi));
 
+    /* lpCommandLine must be a writable buffer; the string GetCommandLine
+     * returns is not guaranteed to be.
+     */
+    cmdline = xstrdup(GetCommandLineA());
     SetEnvironmentVariableA(DAEMON_ENV_VAR, "1");
-    if (!CreateProcessA(NULL, GetCommandLineA(), NULL, NULL, FALSE,
+    if (!CreateProcessA(NULL, cmdline, NULL, NULL, FALSE,
             DETACHED_PROCESS | CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         errx(1, "cannot daemonize: CreateProcess() failed (error %lu)",
              (unsigned long)GetLastError());
     }
+    free(cmdline);
     printf("darkhttpd daemonized, pid %lu\n",
            (unsigned long)GetProcessId(pi.hProcess));
     CloseHandle(pi.hThread);
