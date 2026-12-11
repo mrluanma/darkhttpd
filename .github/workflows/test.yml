@@ -1,0 +1,68 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FUZZ_TIME: "120"
+
+jobs:
+  posix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build unit tests + coverage binary and run suite
+        # devel/Makefile builds test_* unit tests, a coverage+sanitizer
+        # instrumented darkhttpd, then executes devel/run-tests.
+        run: make -C devel
+
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [make_safe_uri, parse_request, socket]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build fuzzer
+        working-directory: devel
+        run: |
+          case "${{ matrix.target }}" in
+            make_safe_uri)
+              clang -g -O -fsanitize=fuzzer,address \
+                fuzz_make_safe_uri.c -o fuzz_make_safe_uri ;;
+            parse_request)
+              clang -g -O -fsanitize=fuzzer,address \
+                fuzz_parse_request.c -o fuzz_parse_request ;;
+            socket)
+              clang -c -DDEBUG -Dmain=darkhttpd -g -O2 \
+                -fsanitize=fuzzer,address ../darkhttpd.c -o fuzz_darkhttpd.o
+              clang++ -g -O2 -DDEBUG -fsanitize=fuzzer,address \
+                fuzz_socket.cc fuzz_darkhttpd.o -o fuzz_socket
+              mkdir -p tmp.fuzz fuzz_socket_testcases
+              echo hello > tmp.fuzz/hello.txt ;;
+          esac
+
+      - name: Fuzz for ${{ env.FUZZ_TIME }}s
+        working-directory: devel
+        run: |
+          case "${{ matrix.target }}" in
+            make_safe_uri)
+              ./fuzz_make_safe_uri -only_ascii=1 \
+                -max_total_time=$FUZZ_TIME fuzz_make_safe_uri_testcases/ ;;
+            parse_request)
+              mkdir -p fuzz_parse_request_testcases
+              ./fuzz_parse_request -max_total_time=$FUZZ_TIME \
+                fuzz_parse_request_testcases/ > /dev/null ;;
+            socket)
+              PORT=18080 ./fuzz_socket -detect_leaks=0 \
+                -max_total_time=$FUZZ_TIME fuzz_socket_testcases/ \
+                > /dev/null ;;
+          esac
