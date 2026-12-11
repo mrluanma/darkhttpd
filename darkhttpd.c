@@ -1166,10 +1166,48 @@ static char *make_safe_url(char *const url) {
 #ifdef _WIN32
     /* On Windows '\' is also a path separator and "name:stream" opens an
      * alternate data stream; both would slip past the '/'-based checks
-     * below, so reject such URLs outright.
+     * below, so reject such URLs outright.  '~' is rejected too: every
+     * long filename has an 8.3 alias ("HIDDEN~1" for ".hidden"), which
+     * would bypass --hide-dotfiles and similar name-based checks.
      */
-    if (strpbrk(url, "\\:") != NULL)
+    if (strpbrk(url, "\\:~") != NULL)
         return NULL;
+
+    /* DOS device names resolve to devices in any directory, so a
+     * component named e.g. "nul" or "com1.txt" must not reach open().
+     */
+    {
+        static const char *const devnames[] = {
+            "con", "prn", "aux", "nul",
+            "com1", "com2", "com3", "com4", "com5",
+            "com6", "com7", "com8", "com9",
+            "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
+            "lpt6", "lpt7", "lpt8", "lpt9"
+        };
+        const char *comp = url;
+        size_t i;
+        while (*comp) {
+            const char *slash = strchr(comp, '/');
+            size_t clen = slash ? (size_t)(slash - comp) : strlen(comp);
+            const char *dot = memchr(comp, '.', clen);
+            size_t nlen = dot ? (size_t)(dot - comp) : clen;
+            /* Windows strips trailing spaces and dots. */
+            while (nlen > 0 && (comp[nlen-1] == ' '))
+                nlen--;
+            if (nlen > 0 && nlen <= 4) {
+                char dev[5];
+                for (i = 0; i < nlen; i++)
+                    dev[i] = (char)tolower((unsigned char)comp[i]);
+                dev[nlen] = 0;
+                for (i = 0; i < sizeof(devnames)/sizeof(*devnames); i++)
+                    if (strcmp(dev, devnames[i]) == 0)
+                        return NULL;
+            }
+            if (slash == NULL)
+                break;
+            comp = slash + 1;
+        }
+    }
 #endif
 
     /* Fast case: skip until first double-slash or dot-dir. */
