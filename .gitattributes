@@ -1,0 +1,2 @@
+devel/fuzz_make_safe_uri_testcases/** -text
+devel/fuzz_socket_testcases/** -text

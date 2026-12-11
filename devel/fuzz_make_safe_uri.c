@@ -141,6 +141,51 @@ void check(char* safe) {
   if (strstr(safe, "/./") != NULL) __builtin_trap();
 }
 
+/* The new make_safe_url rejects some inputs the old one accepted, on
+ * purpose: control characters everywhere, and on Windows also '\',
+ * ':', '~' and DOS device names.  Returns true if a rejection is one
+ * of those intended divergences.
+ */
+int new_reject_is_legit(const uint8_t *data, size_t size) {
+  static const char *const devnames[] = {
+    "con", "prn", "aux", "nul",
+    "com1", "com2", "com3", "com4", "com5",
+    "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
+    "lpt6", "lpt7", "lpt8", "lpt9"
+  };
+  size_t i, j;
+
+  for (i = 0; i < size; i++) {
+    uint8_t c = data[i];
+    if (c < 0x20 || c == 0x7f) return 1;
+#ifdef _WIN32
+    if (c == '\\' || c == ':' || c == '~') return 1;
+#endif
+  }
+
+#ifdef _WIN32
+  /* Check each '/'-separated component for a device base name: the
+   * part before the first '.', with trailing spaces stripped.
+   */
+  i = 0;
+  while (i < size) {
+    size_t clen = 0, nlen = 0;
+    while (i + clen < size && data[i + clen] != '/') clen++;
+    while (nlen < clen && data[i + nlen] != '.') nlen++;
+    while (nlen > 0 && data[i + nlen - 1] == ' ') nlen--;
+    for (j = 0; j < sizeof(devnames)/sizeof(*devnames); j++) {
+      size_t dlen = strlen(devnames[j]);
+      if (dlen == nlen &&
+          strncasecmp((const char *)data + i, devnames[j], dlen) == 0)
+        return 1;
+    }
+    i += clen + 1;
+  }
+#endif
+  return 0;
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   char *buf1 = sdup(data, size);
   char *buf2 = sdup(data, size);
@@ -154,6 +199,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   check(safe2);
   if (safe1 == NULL) {
     if (safe2 != NULL) __builtin_trap();
+  } else if (safe2 == NULL) {
+    if (!new_reject_is_legit(data, size)) {
+      printf("ERROR: new rejected input old accepted\n");
+      __builtin_trap();
+    }
   } else {
     if (strcmp(safe1, safe2) != 0) {
       printf("ERROR: Mismatch: old [%s] new [%s]\n", safe1, safe2);
