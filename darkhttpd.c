@@ -2742,6 +2742,8 @@ static int parse_request(struct connection *conn) {
             (conn->request[bound1] == ' ');
             bound1++)
                 ;
+        if (bound1 == conn->request_length)
+            return 0; /* ran out of request mid-line */
 
         for (bound2 = bound1 + 1;
             (bound2 < conn->request_length) &&
