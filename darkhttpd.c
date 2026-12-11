@@ -694,7 +694,7 @@ static time_t now;
 /* Defaults can be overridden on the command-line */
 static const char *bindaddr;
 static uint16_t bindport = 8080;    /* or 80 if running as root */
-static int max_connections = -1;    /* kern.ipc.somaxconn */
+static int max_connections = -1;    /* conn count cap, see --maxconn */
 static const char *index_name = "index.html";
 static int no_listing = 0;
 static int humanize_sizes = 0;      /* --human-readable */
@@ -716,9 +716,7 @@ static char *custom_hdrs = NULL;
 static char *trusted_ip = NULL;     /* Address of a trusted reverse proxy */
 static uint64_t num_requests = 0, total_in = 0, total_out = 0;
 static int accepting = 1;           /* set to 0 to stop accept()ing */
-#ifdef _WIN32
 static int num_connections = 0;     /* live connections in connlist */
-#endif
 static int syslog_enabled = 0;
 static volatile int running = 0; /* signal handler sets this to false */
 
@@ -1942,14 +1940,12 @@ static void parse_commandline(const int argc, char *argv[]) {
             errx(1, "unknown argument `%s'", argv[i]);
     }
 
-#ifdef _WIN32
-    /* Winsock fd_sets hold at most FD_SETSIZE sockets and sockin takes
-     * one; beyond that FD_SET drops entries silently and the affected
-     * connections would hang.
+    /* select() fd_sets hold at most FD_SETSIZE sockets and sockin takes
+     * one; beyond that, FD_SET drops entries silently (Winsock) or
+     * writes out of bounds (POSIX), so cap the connection count.
      */
     if (max_connections == -1 || max_connections > FD_SETSIZE - 1)
         max_connections = FD_SETSIZE - 1;
-#endif
 }
 
 /* Allocate and initialize an empty connection. */
@@ -2025,6 +2021,19 @@ static void accept_connection(void) {
         return;
     }
 
+#ifndef _WIN32
+    /* select() can't watch fds >= FD_SETSIZE - FD_SET would write out
+     * of bounds.  Refuse such a socket instead of corrupting memory;
+     * resume accepting once a lower fd frees up.
+     */
+    if (fd >= FD_SETSIZE) {
+        close(fd);
+        accepting = 0;
+        swarn("accept(): fd >= FD_SETSIZE");
+        return;
+    }
+#endif
+
     /* Allocate and initialize struct connection. */
     conn = new_connection();
     conn->socket = fd;
@@ -2040,10 +2049,8 @@ static void accept_connection(void) {
         *(in_addr_t *)&conn->client = addrin.sin_addr.s_addr;
     }
     LIST_INSERT_HEAD(&connlist, conn, entries);
-#ifdef _WIN32
     if (++num_connections >= max_connections)
         accepting = 0;
-#endif
 
     if (debug) {
 #ifdef HAVE_INET6
@@ -3697,9 +3704,7 @@ static void httpd_poll(void) {
             if (conn->conn_close) {
                 LIST_REMOVE(conn, entries);
                 free_connection(conn);
-#ifdef _WIN32
                 num_connections--;
-#endif
                 free(conn);
             } else {
                 recycle_connection(conn);
