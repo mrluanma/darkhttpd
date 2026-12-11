@@ -1812,9 +1812,13 @@ static void parse_commandline(const int argc, char *argv[]) {
     /* walk through the remainder of the arguments (if any) */
     for (i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--port") == 0) {
+            long long port;
             if (++i >= argc)
                 errx(1, "missing number after --port");
-            bindport = (uint16_t)xstr_to_num(argv[i]);
+            port = xstr_to_num(argv[i]);
+            if (port < 1 || port > 65535)
+                errx(1, "port \"%s\" is out of range 1-65535", argv[i]);
+            bindport = (uint16_t)port;
         }
         else if (strcmp(argv[i], "--addr") == 0) {
             if (++i >= argc)
@@ -1963,7 +1967,7 @@ static void parse_commandline(const int argc, char *argv[]) {
         else if (strcmp(argv[i], "--header") == 0) {
             if (++i >= argc)
                 errx(1, "missing argument after --header");
-            if (strchr(argv[i], '\n') != NULL || strstr(argv[i], ": ") == NULL)
+            if (strpbrk(argv[i], "\r\n") != NULL || strstr(argv[i], ": ") == NULL)
                 errx(1, "malformed argument after --header");
             char *old_custom_hdrs = custom_hdrs;
             xasprintf(&custom_hdrs, "%s%s\r\n", old_custom_hdrs, argv[i]);
