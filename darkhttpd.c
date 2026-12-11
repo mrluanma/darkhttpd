@@ -3426,13 +3426,25 @@ static void poll_recv_request(struct connection *conn) {
                       "Your request was dropped because it was too long.");
         conn->state = SEND_HEADER;
     }
-    /* process request if we have all of it */
-    else if ((conn->request_length > 2) &&
-        (memcmp(conn->request+conn->request_length-2, "\n\n", 2) == 0))
+    /* process request if we have all of it: scan for the first
+     * end-of-headers marker so a request with trailing bytes (body or
+     * a pipelined request) is not left waiting.
+     */
+    else {
+        size_t i;
+        for (i = 0; i + 3 < conn->request_length; i++)
+            if (memcmp(conn->request + i, "\r\n\r\n", 4) == 0)
+                break;
+        if (i + 3 < conn->request_length)
             process_request(conn);
-    else if ((conn->request_length > 4) &&
-        (memcmp(conn->request+conn->request_length-4, "\r\n\r\n", 4) == 0))
-            process_request(conn);
+        else {
+            for (i = 0; i + 1 < conn->request_length; i++)
+                if (memcmp(conn->request + i, "\n\n", 2) == 0)
+                    break;
+            if (i + 1 < conn->request_length)
+                process_request(conn);
+        }
+    }
 
     /* if we've moved on to the next state, try to send right away, instead of
      * going through another iteration of the select() loop.
