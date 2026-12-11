@@ -2339,7 +2339,7 @@ static void strntoupper(char *str, const size_t length) {
     size_t i;
 
     for (i = 0; i < length; i++)
-        str[i] = (char)toupper(str[i]);
+        str[i] = (char)toupper((unsigned char)str[i]);
 }
 
 /* If a connection has been idle for more than timeout_secs, it will be
