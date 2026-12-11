@@ -3110,8 +3110,8 @@ static void process_get(struct connection *conn) {
     }
 
     if (want_hide_dotfiles) {
-        size_t i;
-        for (i = 0; i < strlen(decoded_url) - 1; i++) {
+        size_t i, ulen = strlen(decoded_url);
+        for (i = 0; i + 1 < ulen; i++) {
             if (decoded_url[i] == '/' && decoded_url[i + 1] == '.') {
                 free(decoded_url);
                 /* Don't serve dot files when using --hide-dotfiles */
