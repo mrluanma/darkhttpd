@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdlib>
 #include <thread>
 
@@ -47,13 +48,34 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd == -1) err(1, "socket");
 
-  if (connect(fd, (const struct sockaddr*)&addrin, sizeof(struct sockaddr)) ==
-      -1) {
-    if (errno == EINTR) {
-      // Just a hiccup.
-      return 0;
+  // Close with RST instead of FIN: avoids the client-side TIME_WAIT that
+  // would otherwise exhaust ephemeral ports over thousands of iterations.
+  struct linger lin = {1, 0};
+  if (setsockopt(fd, SOL_SOCKET, SO_LINGER, &lin, sizeof(lin)) == -1)
+    err(1, "setsockopt SO_LINGER");
+
+  // Under sustained fuzzing the listen backlog can transiently fill up;
+  // retry briefly before declaring failure. A persistently refused connect
+  // still means the server died, so surface that.
+  bool connected = false;
+  for (int attempt = 0; attempt < 200; attempt++) {
+    if (connect(fd, (const struct sockaddr*)&addrin,
+               sizeof(struct sockaddr)) == 0) {
+      connected = true;
+      break;
     }
-    err(1, "connect");
+    if (errno == EISCONN) {
+      connected = true;
+      break;
+    }
+    if (errno != EINTR && errno != ECONNREFUSED && errno != ECONNRESET &&
+        errno != EADDRINUSE && errno != EADDRNOTAVAIL) {
+      err(1, "connect");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  if (!connected) {
+    err(1, "connect: server not accepting after 200 attempts");
   }
 
   sent = send(fd, data, size, 0);

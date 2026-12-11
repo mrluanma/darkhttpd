@@ -718,7 +718,7 @@ static uint64_t num_requests = 0, total_in = 0, total_out = 0;
 static int accepting = 1;           /* set to 0 to stop accept()ing */
 static int num_connections = 0;     /* live connections in connlist */
 static int syslog_enabled = 0;
-static volatile int running = 0; /* signal handler sets this to false */
+volatile int running = 0; /* signal handler sets this to false */
 
 #define INVALID_UID ((uid_t) -1)
 #define INVALID_GID ((gid_t) -1)
