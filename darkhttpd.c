@@ -2980,7 +2980,8 @@ static void generate_dir_listing(struct connection *conn, const char *path,
     append_escaped(listing, decoded_url);
     append(listing, "</h1>\n<pre>\n");
 
-    spaces = xmalloc(maxlen);
+    /* maxlen is 0 for an empty dir; malloc(0) may legally return NULL. */
+    spaces = xmalloc(maxlen ? maxlen : 1);
     memset(spaces, ' ', maxlen);
 
     /* append ".." entry if not in wwwroot */
