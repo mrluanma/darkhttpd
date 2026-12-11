@@ -45,6 +45,8 @@ static const int debug = 1;
 #endif
 
 #ifdef _WIN32
+/* MSVCRT printf lacks C99 %zu/%lld; mingw's ANSI stdio provides them. */
+# define __USE_MINGW_ANSI_STDIO 1
 /* Target Windows XP (5.1) unless the user overrides it. */
 # ifndef _WIN32_WINNT
 #  define _WIN32_WINNT 0x0501
@@ -160,8 +162,15 @@ static const int debug = 1;
 #ifndef __printflike
 # ifdef __GNUC__
 /* [->] borrowed from FreeBSD's src/sys/sys/cdefs.h,v 1.102.2.2.2.1 */
-#  define __printflike(fmtarg, firstvararg) \
+/* On Windows the printf archetype defaults to MSVCRT semantics, but we
+ * use mingw's ANSI stdio (C99) instead, so check against gnu_printf. */
+#  ifdef _WIN32
+#   define __printflike(fmtarg, firstvararg) \
+             __attribute__((__format__(__gnu_printf__, fmtarg, firstvararg)))
+#  else
+#   define __printflike(fmtarg, firstvararg) \
              __attribute__((__format__(__printf__, fmtarg, firstvararg)))
+#  endif
 /* [<-] */
 # else
 #  define __printflike(fmtarg, firstvararg)
@@ -195,6 +204,20 @@ typedef int gid_t;
 typedef SOCKET sock_t;  /* unlike fds, SOCKET is uintptr-wide on x64 */
 typedef struct _stat64 fs_stat_t;
 typedef _WDIR fs_dirstream;
+
+/* printf-family that renders UTF-8 correctly: when the stream is a
+ * console handle the text goes out via WriteConsoleW, otherwise the
+ * raw UTF-8 bytes are written.  (Implementations further down.)
+ */
+static int u8vfprintf(FILE *f, const char *format, va_list ap);
+static int u8fprintf(FILE *f, const char *format, ...) __printflike(2, 3);
+static int u8printf(const char *format, ...) __printflike(1, 2);
+#undef fprintf
+#undef vfprintf
+#undef printf
+#define fprintf  u8fprintf
+#define vfprintf u8vfprintf
+#define printf   u8printf
 
 #ifndef O_NONBLOCK
 # define O_NONBLOCK 0
@@ -847,6 +870,55 @@ static char *w8u(const WCHAR *w) {
         return NULL;
     }
     return s;
+}
+
+static int u8vfprintf(FILE *f, const char *format, va_list ap) {
+    char stack[4096], *buf = stack;
+    HANDLE h;
+    va_list ap2;
+    int n;
+
+    va_copy(ap2, ap);
+    n = vsnprintf(stack, sizeof(stack), format, ap2);
+    va_end(ap2);
+    if (n < 0)
+        return n;
+    if ((size_t)n >= sizeof(stack)) {
+        buf = xmalloc((size_t)n + 1);
+        vsnprintf(buf, (size_t)n + 1, format, ap);
+    }
+    h = (HANDLE)_get_osfhandle(_fileno(f));
+    if (h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_CHAR) {
+        WCHAR *w = u8w(buf);
+        if (w != NULL) {
+            DWORD wrote;
+            WriteConsoleW(h, w, (DWORD)wcslen(w), &wrote, NULL);
+            free(w);
+        } else
+            fwrite(buf, 1, (size_t)n, f); /* give up: raw bytes */
+    } else
+        fwrite(buf, 1, (size_t)n, f);
+    if (buf != stack)
+        free(buf);
+    return n;
+}
+
+static int u8fprintf(FILE *f, const char *format, ...) {
+    va_list ap;
+    int n;
+    va_start(ap, format);
+    n = u8vfprintf(f, format, ap);
+    va_end(ap);
+    return n;
+}
+
+static int u8printf(const char *format, ...) {
+    va_list ap;
+    int n;
+    va_start(ap, format);
+    n = u8vfprintf(stdout, format, ap);
+    va_end(ap);
+    return n;
 }
 #endif /* _WIN32 */
 
