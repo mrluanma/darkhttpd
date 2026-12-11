@@ -2176,8 +2176,12 @@ static char *clf_date(char *dest, const time_t when) {
         off = (long)difftime(when_copy, mktime(&gt));
     }
     len = strlen(dest);
-    snprintf(dest + len, CLF_DATE_LEN - len, "%+03ld%02ld]",
-             off / 3600, labs(off % 3600) / 60);
+    /* Print the sign explicitly: for |off| < 3600 negative, off/3600
+     * truncates toward zero and %+03ld would emit "+00".
+     */
+    snprintf(dest + len, CLF_DATE_LEN - len, "%c%02ld%02ld]",
+             off < 0 ? '-' : '+',
+             labs(off) / 3600, (labs(off) % 3600) / 60);
 #else
     if (strftime(dest, CLF_DATE_LEN,
                  "[%d/%b/%Y:%H:%M:%S %z]", localtime(&when_copy)) == 0) {
