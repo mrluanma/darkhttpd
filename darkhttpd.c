@@ -3420,20 +3420,19 @@ static void poll_recv_request(struct connection *conn) {
     conn->request[conn->request_length] = 0;
     total_in += (size_t)recvd;
 
-    /* process request if we have all of it */
-    if ((conn->request_length > 2) &&
-        (memcmp(conn->request+conn->request_length-2, "\n\n", 2) == 0))
-            process_request(conn);
-    else if ((conn->request_length > 4) &&
-        (memcmp(conn->request+conn->request_length-4, "\r\n\r\n", 4) == 0))
-            process_request(conn);
-
     /* die if it's too large */
     if (conn->request_length > MAX_REQUEST_LENGTH) {
         default_reply(conn, 413, "Request Entity Too Large",
                       "Your request was dropped because it was too long.");
         conn->state = SEND_HEADER;
     }
+    /* process request if we have all of it */
+    else if ((conn->request_length > 2) &&
+        (memcmp(conn->request+conn->request_length-2, "\n\n", 2) == 0))
+            process_request(conn);
+    else if ((conn->request_length > 4) &&
+        (memcmp(conn->request+conn->request_length-4, "\r\n\r\n", 4) == 0))
+            process_request(conn);
 
     /* if we've moved on to the next state, try to send right away, instead of
      * going through another iteration of the select() loop.
