@@ -3531,7 +3531,10 @@ static ssize_t send_from_file(const sock_t s, const int fd,
         else
             return -1;
     else
-        return size;
+        /* ret == 0 can still mean a short send (e.g. the file shrank
+         * after fstat); report what actually went out.
+         */
+        return sent;
 #else
 #if defined(__linux) || defined(__sun__)
     /* Limit truly ridiculous (LARGEFILE) requests. */
