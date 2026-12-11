@@ -1156,6 +1156,15 @@ static char *make_safe_url(char *const url) {
     if (*src != '/')
         return NULL;
 
+    /* Control characters are never valid in a path, and a decoded URL
+     * is echoed into reply headers (Location:), where \r\n would allow
+     * response splitting.
+     */
+    for (src = url; *src; src++)
+        if ((unsigned char)*src < 0x20 || (unsigned char)*src == 0x7f)
+            return NULL;
+    src = url;
+
 #ifdef _WIN32
     /* On Windows '\' is also a path separator and "name:stream" opens an
      * alternate data stream; both would slip past the '/'-based checks
@@ -2428,6 +2437,33 @@ static void default_reply(struct connection *conn,
     conn->reply_start = 0;
 }
 
+/* Escape < > & ' " into HTML entities. */
+static void append_escaped(struct apbuf *dst, const char *src) {
+    int pos = 0;
+    while (src[pos] != '\0') {
+        switch (src[pos]) {
+            case '<':
+                append(dst, "&lt;");
+                break;
+            case '>':
+                append(dst, "&gt;");
+                break;
+            case '&':
+                append(dst, "&amp;");
+                break;
+            case '\'':
+                append(dst, "&apos;");
+                break;
+            case '"':
+                append(dst, "&quot;");
+                break;
+            default:
+                appendl(dst, src+pos, 1);
+        }
+        pos++;
+    }
+}
+
 static void redirect(struct connection *conn, const char *format, ...)
     __printflike(2, 3);
 static void redirect(struct connection *conn, const char *format, ...) {
@@ -2441,14 +2477,25 @@ static void redirect(struct connection *conn, const char *format, ...) {
     /* Only really need to calculate the date once. */
     rfc1123_date(date, now);
 
-    conn->reply_length = xasprintf(&(conn->reply),
-     "<!DOCTYPE html><html><head><title>301 Moved Permanently</title></head><body>\n"
-     "<h1>Moved Permanently</h1>\n"
-     "Moved to: <a href=\"%s\">%s</a>\n" /* where x 2 */
-     "<hr>\n"
-     "%s" /* generated on */
-     "</body></html>\n",
-     where, where, generated_on(date));
+    {
+        /* The body echoes the target, which may contain characters
+         * that need HTML escaping.
+         */
+        struct apbuf *reply = make_apbuf();
+        append(reply,
+         "<!DOCTYPE html><html><head><title>301 Moved Permanently</title></head><body>\n"
+         "<h1>Moved Permanently</h1>\n"
+         "Moved to: <a href=\"");
+        append_escaped(reply, where);
+        append(reply, "\">");
+        append_escaped(reply, where);
+        append(reply, "</a>\n<hr>\n");
+        append(reply, generated_on(date));
+        append(reply, "</body></html>\n");
+        conn->reply = reply->str;
+        conn->reply_length = (off_t)reply->length;
+        free(reply); /* don't free inside of reply */
+    }
 
     conn->header_length = xasprintf(&(conn->header),
      "HTTP/1.1 301 Moved Permanently\r\n"
@@ -2816,33 +2863,6 @@ static void urlencode(const char *src, char *dest) {
         }
     }
     dest[j] = '\0';
-}
-
-/* Escape < > & ' " into HTML entities. */
-static void append_escaped(struct apbuf *dst, const char *src) {
-    int pos = 0;
-    while (src[pos] != '\0') {
-        switch (src[pos]) {
-            case '<':
-                append(dst, "&lt;");
-                break;
-            case '>':
-                append(dst, "&gt;");
-                break;
-            case '&':
-                append(dst, "&amp;");
-                break;
-            case '\'':
-                append(dst, "&apos;");
-                break;
-            case '"':
-                append(dst, "&quot;");
-                break;
-            default:
-                appendl(dst, src+pos, 1);
-        }
-        pos++;
-    }
 }
 
 /* Format a byte count as a short human-readable string, e.g. "4.2M",
